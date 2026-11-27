@@ -32,3 +32,6 @@ Thumbs.db
 # Temporary / cache files
 *.tmp
 *.bak
+
+# Verification harness (rutas absolutas especificas de esta maquina)
+.syntaxcheck/
