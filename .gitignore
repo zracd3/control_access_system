@@ -1,0 +1,34 @@
+# Arduino IDE build artifacts
+*.bin
+*.elf
+*.hex
+*.o
+*.d
+*.map
+*.list
+*.s
+*.preproc.cpp
+*.preproc.h
+
+# PlatformIO build output
+.pio/
+*.cpp.o
+
+# Arduino IDE data
+.arduino15/
+
+# Logs
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+*.code-workspace
+
+# Temporary / cache files
+*.tmp
+*.bak
