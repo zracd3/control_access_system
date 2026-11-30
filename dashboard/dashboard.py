@@ -1,13 +1,20 @@
-from fastapi import FastAPI, Response
+from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from datetime import datetime
-from typing import List
+from typing import List, Optional
+from html import escape
+import re
 import sqlite3
 
 app = FastAPI(title="Sistema de Asistencia Real")
 
 DB_FILE = "asistencia.db"
+
+# El firmware nuevo manda la hora en su propio campo; el antiguo la metía dentro
+# del campo 'tipo'. Este patrón permite distinguir ambos casos.
+RE_HORA = re.compile(r"^\s*\d{1,2}:\d{2},?\s*$")
+
 
 # --- CONFIGURACIÓN INICIAL DE LA BASE DE DATOS ---
 def init_db():
@@ -20,11 +27,22 @@ def init_db():
             huella_id INTEGER,
             nombre TEXT,
             fecha_hora TEXT,
-            hora_esp32 TEXT
+            hora_esp32 TEXT,
+            tipo TEXT
         )
     """)
     conn.commit()
+
+    # Migración: bases creadas antes de que existiera la columna 'tipo'.
+    # CREATE TABLE IF NOT EXISTS no modifica tablas ya creadas, así que hay que
+    # agregar la columna explícitamente o el panel fallará al consultarla.
+    columnas = {fila[1] for fila in cursor.execute("PRAGMA table_info(marcas)")}
+    if "tipo" not in columnas:
+        cursor.execute("ALTER TABLE marcas ADD COLUMN tipo TEXT")
+        conn.commit()
+
     conn.close()
+
 
 init_db()
 
@@ -43,6 +61,7 @@ server_flags = {
 class RegistroAsistencia(BaseModel):
     huella_id: int
     tipo: str
+    hora: Optional[str] = None
 
 class WorkerEventSchema(BaseModel):
     id_empleado: str
@@ -64,21 +83,34 @@ def sincronizar_banderas():
 @app.post("/api/asistencia")
 def registrar_asistencia(registro: RegistroAsistencia):
     nombre_empleado = empleados_db.get(registro.huella_id, "Desconocido")
-    hora_actual = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    fecha_servidor = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    hora_esp32 = registro.tipo.strip()
-    
+    # Separamos los dos datos que llegan del ESP32: tipo de evento y hora.
+    tipo_recibido = (registro.tipo or "").strip()
+    hora_recibida = (registro.hora or "").strip()
+
+    # Compatibilidad con firmware antiguo: enviaba "HH:MM," dentro de 'tipo'
+    # y no mandaba el campo 'hora'.
+    if not hora_recibida and RE_HORA.match(tipo_recibido):
+        hora_recibida = tipo_recibido
+        tipo_recibido = ""
+
+    # Normalizamos "08:31," -> "08:31"
+    hora_esp32 = hora_recibida.rstrip(",").strip()
+    tipo_evento = tipo_recibido.upper()
+
     # Insertar el registro en la base de datos SQLite
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     cursor.execute(
-        "INSERT INTO marcas (huella_id, nombre, fecha_hora, hora_esp32) VALUES (?, ?, ?, ?)",
-        (registro.huella_id, nombre_empleado, hora_actual, hora_esp32)
+        "INSERT INTO marcas (huella_id, nombre, fecha_hora, hora_esp32, tipo) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (registro.huella_id, nombre_empleado, fecha_servidor, hora_esp32, tipo_evento)
     )
     conn.commit()
     conn.close()
-    
-    print(f"[DB GUARDADO] {nombre_empleado} | Hora esp32: {hora_esp32}")
+
+    print(f"[DB GUARDADO] {nombre_empleado} | {tipo_evento or '-'} | Hora esp32: {hora_esp32 or '-'}")
     return {"status": "ok", "guardado": True}
 
 # 2. El endpoint acepta una Lista (List[WorkerEventSchema]) de objetos JSON
@@ -88,7 +120,7 @@ def sincronizar_tabla_completa(lista_registros: List[WorkerEventSchema]):
     print("\n--- [DEBUG ESP32] DATOS RECIBIDOS ---")
     print(lista_registros)
     
-    conn = sqlite3.connect("asistencia.db")
+    conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
 
     cursor.execute("""
@@ -129,14 +161,25 @@ def pagina_monitoreo():
     # Leer todos los registros de la base de datos
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
-    cursor.execute("SELECT nombre, huella_id, fecha_hora, tipo FROM marcas ORDER BY id DESC")
+    cursor.execute(
+        "SELECT nombre, huella_id, fecha_hora, tipo, hora_esp32 "
+        "FROM marcas ORDER BY id DESC"
+    )
     filas = cursor.fetchall()
     conn.close()
     
     # Generar las filas de la tabla en HTML dinámicamente
+    # 'tipo' viene del cliente, por lo que se escapa antes de insertarlo en el HTML.
     tabla_html = ""
     for f in filas:
-        tabla_html += f"<tr><td>{f[0]}</td><td>{f[1]}</td><td>{f[2]}</td><td>{f[3]}</td></tr>"
+        nombre, huella_id, fecha_hora, tipo, hora_esp32 = f
+        tabla_html += (
+            f"<tr><td>{escape(str(nombre))}</td>"
+            f"<td>{escape(str(huella_id))}</td>"
+            f"<td>{escape(str(fecha_hora))}</td>"
+            f"<td>{escape(tipo) if tipo else '-'}</td>"
+            f"<td>{escape(hora_esp32) if hora_esp32 else '-'}</td></tr>"
+        )
         
     # Estructura de la página Web (HTML + CSS básico)
     html_content = f"""
@@ -162,8 +205,9 @@ def pagina_monitoreo():
             <tr>
                 <th>Empleado</th>
                 <th>ID Huella</th>
-                <th>Fecha y Hora</th>
+                <th>Fecha y Hora (servidor)</th>
                 <th>Tipo de Evento</th>
+                <th>Hora (ESP32)</th>
             </tr>
             {tabla_html}
         </table>

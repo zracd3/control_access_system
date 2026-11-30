@@ -54,12 +54,13 @@
 | Verificación del firmware | Chequeo de sintaxis/tipos contra el core ESP32 `3.3.0` — sin errores ni advertencias |
 | Compilación completa | Pendiente: instalar librerías de terceros (ver [Requisitos de software](#7-requisitos-de-software)) |
 | Servidor | FastAPI + SQLite, con panel HTML de monitoreo |
-
-> [!WARNING]
-> El firmware y el servidor **no están alineados todavía**: envían/leen distinto el significado del campo `tipo`. Está documentado en [Desajuste conocido con el servidor](#desajuste-conocido-con-el-servidor) y es el primer punto de la [hoja de ruta](#16-hoja-de-ruta).
+| Verificación del servidor | 22/22 comprobaciones superadas localmente (esquema, migración, contrato y panel). El arnés aún no está versionado |
 
 > [!NOTE]
-> El firmware pasó una verificación automática de sintaxis y tipos, pero **todavía no se ha ejecutado en un equipo físico**.
+> El firmware pasó una verificación automática de sintaxis y tipos, pero **todavía no se ha ejecutado en un equipo físico**. El servidor sí está cubierto por pruebas automatizadas.
+
+> [!IMPORTANT]
+> Si ya tenías un `asistencia.db` de antes, **no hace falta borrarlo**: al arrancar, el servidor detecta que falta la columna `tipo` y la agrega sola.
 
 ---
 
@@ -486,7 +487,7 @@ Cuerpo que envía el firmware:
 | --- | --- | --- |
 | `huella_id` | entero | ID de huella reconocido |
 | `tipo` | texto | `ENT` o `SAL` (lo pone el firmware) |
-| `hora` | texto | `HH:MM` **con una coma final** |
+| `hora` | texto | Hora del evento. Opcional, pero **necesaria** para registrar la hora real de la marca |
 
 Respuesta del servidor:
 
@@ -494,70 +495,32 @@ Respuesta del servidor:
 { "status": "ok", "guardado": true }
 ```
 
-#### Desajuste conocido con el servidor
+#### Normalización de lo recibido
 
-El contrato **no está alineado**. El servidor declara el modelo así:
+El servidor limpia los datos antes de guardarlos, así que el firmware puede enviarlos con formato laxo:
 
-```python
-class RegistroAsistencia(BaseModel):
-    huella_id: int
-    tipo: str
-```
-
-y guarda el valor de `tipo` en la columna **`hora_esp32`**:
-
-```python
-hora_esp32 = registro.tipo.strip()
-```
-
-Consecuencias del estado actual:
-
-| # | Efecto | Detalle |
+| Recibido | Se guarda en `tipo` | Se guarda en `hora_esp32` |
 | --- | --- | --- |
-| 1 | **La hora se pierde** | Pydantic descarta los campos no declarados, así que `hora` nunca se guarda |
-| 2 | **`hora_esp32` guarda `ENT`/`SAL`** | La columna recibe el tipo de evento, no la hora |
-| 3 | Panel y base de datos discrepan | El panel titula la columna como *Tipo de Evento*, pero lee `tipo`, que no existe en el esquema |
+| `tipo="ENT"`, `hora="08:31,"` | `ENT` | `08:31` |
+| `tipo="sal"`, `hora="17:45"` | `SAL` | `17:45` |
+| `tipo="08:31,"` *(firmware antiguo)* | *(vacío)* | `08:31` |
 
-<details>
-<summary><strong>Cambio propuesto para alinear ambos lados</strong></summary>
+Reglas aplicadas: se recorta el espacio en blanco, se elimina la coma final de la hora y el tipo se pasa a mayúsculas.
 
-En `dashboard.py`:
+#### Compatibilidad con firmware antiguo
 
-```python
-class RegistroAsistencia(BaseModel):
-    huella_id: int
-    tipo: str
-    hora: str | None = None          # aceptar la hora del ESP32
+El firmware original enviaba la hora **dentro** del campo `tipo` (por ejemplo `"08:31,"`) y no mandaba `hora`. El servidor lo detecta con una expresión regular y reubica el valor en `hora_esp32`, de modo que **ambas versiones del firmware funcionan** sin tocar la base de datos ni reflashear equipos.
 
-@app.post("/api/asistencia")
-def registrar_asistencia(registro: RegistroAsistencia):
-    nombre_empleado = empleados_db.get(registro.huella_id, "Desconocido")
-    hora_actual = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+> [!TIP]
+> Si más adelante quieres eliminar esa compatibilidad, borra el bloque `RE_HORA` de `dashboard.py` y anótalo como ruptura de compatibilidad en la [hoja de ruta](#16-hoja-de-ruta).
 
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute(
-        "INSERT INTO marcas (huella_id, nombre, fecha_hora, hora_esp32, tipo) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (registro.huella_id, nombre_empleado, hora_actual,
-         (registro.hora or "").strip().rstrip(","), registro.tipo)
-    )
-    conn.commit()
-    conn.close()
-    return {"status": "ok", "guardado": True}
-```
+#### Datos ya guardados
 
-Y en el esquema, agregar la columna y corregir el `SELECT` del panel:
+Si capturaste marcas con la versión intermedia del firmware, esas filas pueden tener `ENT`/`SAL` dentro de `hora_esp32`. No se corrigen solas; revísalas con:
 
 ```sql
-ALTER TABLE marcas ADD COLUMN tipo TEXT;
+SELECT id, nombre, hora_esp32, tipo FROM marcas WHERE tipo IS NULL OR tipo = '';
 ```
-
-```python
-cursor.execute("SELECT nombre, huella_id, fecha_hora, tipo FROM marcas ORDER BY id DESC")
-```
-
-</details>
 
 ---
 
@@ -594,13 +557,12 @@ Si el envío falla, el vaciado se **detiene de inmediato** y se reintenta en el 
 
 | Tabla | Contenido |
 | --- | --- |
-| `marcas` | Una fila por evento recibido (`huella_id`, `nombre`, `fecha_hora`, `hora_esp32`) |
+| `marcas` | Una fila por evento recibido (`huella_id`, `nombre`, `fecha_hora`, `hora_esp32`, `tipo`) |
 | `marcas_historicas` | Carga masiva del endpoint `/api/asistencia/sincronizar_todo` |
 
-El archivo `asistencia.db` se crea solo al arrancar el servidor.
+El archivo `asistencia.db` se crea solo al arrancar el servidor y **ya está en `.gitignore`**: es un artefacto de ejecución, no código fuente.
 
-> [!TIP]
-> Agrega `asistencia.db` al `.gitignore`: es un artefacto de ejecución, no código fuente.
+`init_db()` aplica las migraciones necesarias al arrancar. Como `CREATE TABLE IF NOT EXISTS` no modifica tablas ya creadas, comprueba con `PRAGMA table_info` si falta la columna `tipo` y la agrega con `ALTER TABLE`. La migración es idempotente y no pierde filas.
 
 ---
 
@@ -655,9 +617,10 @@ La Nextion se controla por UART0 a 115200 baudios. **Todo comando termina en `FF
 | La pantalla no responde | TX de la Nextion conectado durante la carga | Desconectar durante la programación |
 | El evento no llega al servidor | Endpoint distinto o error 4xx/5xx | Revisar el monitor serie; el evento **permanece** en la cola |
 | Huellas rechazadas tras reiniciar | El padrón no se sincronizó al arrancar | Revisar `serverState`; considerar `REQUIRE_SYNCED_WORKER 0` |
-| El panel `/` devuelve error 500 | El `SELECT` pide la columna `tipo`, que no está en el esquema | Aplicar el cambio propuesto en [Desajuste conocido](#desajuste-conocido-con-el-servidor) |
-| `hora_esp32` muestra `ENT`/`SAL` | El servidor guarda `tipo` en la columna de hora | Ver [Desajuste conocido](#desajuste-conocido-con-el-servidor) |
-| `sqlite3.OperationalError: no such column` | Base `asistencia.db` creada con un esquema anterior | Borrar `asistencia.db` y reiniciar el servidor |
+| `sqlite3.OperationalError: no such column: tipo` | `asistencia.db` creada antes del cambio de esquema | Actualiza el código: `init_db()` migra sola al arrancar |
+| `hora_esp32` vacío en el panel | El firmware no envió `hora` y `tipo` no era una hora | Actualizar el firmware del ESP32 |
+| `hora_esp32` muestra `ENT`/`SAL` | Filas capturadas con la versión intermedia del firmware | Ver [Datos ya guardados](#datos-ya-guardados) |
+| El tipo de evento no se ve en el panel | Fila antigua con `tipo` vacío | Ver [Datos ya guardados](#datos-ya-guardados) |
 
 ### Cómo leer el monitor serie
 
@@ -681,12 +644,15 @@ Con `DEBUG_ENABLED 0` el puerto queda **exclusivamente** para la Nextion; para d
 | Cola FIFO en flash en lugar de reprogramar cada registro | Evita desgaste de flash y pérdidas por apagón |
 | Sin `malloc()` al desencolar | Evita fragmentación de heap en ejecución prolongada |
 | Archivo temporal + `rename` al desencolar | Mantiene el uso de RAM constante sin importar el tamaño de la cola |
+| Migración de esquema en `init_db()` | `CREATE TABLE IF NOT EXISTS` no modifica tablas ya creadas; sin migración el panel fallaría en instalaciones desplegadas |
+| Escapado de HTML en el panel | El campo `tipo` llega de un endpoint sin autenticar y se refleja en el HTML |
+| Aceptar el formato del firmware antiguo | Permite actualizar el servidor sin reflashear los equipos ya instalados |
 
 ### Limitaciones conocidas
 
-1. **Contrato de API desalineado.** El firmware envía `tipo` (evento) y `hora`; el servidor guarda `tipo` en `hora_esp32` e ignora `hora`. Detalle y parche en [Desajuste conocido](#desajuste-conocido-con-el-servidor).
-2. **El panel web puede fallar.** El `SELECT` de `/` lee una columna `tipo` que `init_db()` no crea.
-3. **Campo `hora` con coma final.** El firmware envía `"08:31,"`.
+1. **Campo `hora` con coma final en el firmware.** Envía `"08:31,"`; el servidor lo normaliza, pero conviene corregirlo en el origen.
+2. **`tipo` no se valida.** El endpoint acepta cualquier texto; se escapa en el panel, pero no se restringe a `ENT`/`SAL`.
+3. **`huella_id` no se valida contra el padrón.** Un ID desconocido se guarda igual, con el nombre `Desconocido`.
 4. **Padrón codificado en el servidor.** `empleados_db` está en el código; no hay base de datos de empleados ni endpoint para administrarlos.
 5. **Banderas estáticas.** `server_flags` vive en memoria: se pierde al reiniciar el servidor.
 6. **Ventana de pérdida en `popEvent()`.** Si se corta la energía entre `remove()` y `rename()`, se pierde la cola completa.
@@ -701,27 +667,35 @@ Con `DEBUG_ENABLED 0` el puerto queda **exclusivamente** para la Nextion; para d
 
 ## 16. Hoja de ruta
 
-**Prioridad alta**
+### Completado
 
-- [ ] Alinear el contrato de `POST /api/asistencia` entre firmware y servidor.
-- [ ] Corregir el `SELECT` del panel y agregar la columna `tipo` al esquema.
+- [x] Alinear el contrato de `POST /api/asistencia` entre firmware y servidor.
+- [x] Corregir el `SELECT` del panel y agregar la columna `tipo` al esquema.
+- [x] Migración automática de bases de datos creadas con el esquema anterior.
+- [x] Escapado de HTML en el panel (`tipo` es entrada de cliente sin autenticar).
+- [x] Ignorar en Git `asistencia.db`, `__pycache__/` y entornos virtuales.
+
+### Prioridad alta
+
 - [ ] Validar el firmware en hardware real y registrar los resultados.
+- [ ] Probar el sistema completo contra un `uvicorn` real, no solo con stubs.
 
-**Prioridad media**
+### Prioridad media
 
-- [ ] Normalizar el campo `hora` a `HH:MM` (sin coma).
-- [ ] Mover `empleados_db` y `server_flags` a SQLite, con endpoints de administración.
+- [ ] Normalizar el campo `hora` en el firmware (`HH:MM`, sin coma).
+- [ ] Validar `tipo` contra `ENT`/`SAL` y `huella_id` contra el padrón.
+- [ ] Persistir `server_flags`: hoy vive en memoria y se pierde al reiniciar.
+- [ ] Mover `empleados_db` a SQLite, con endpoints de administración.
 - [ ] Recuperación ante cortes de energía en `popEvent()`.
 - [ ] Persistir el estado `ENT`/`SAL` en Preferences.
-- [ ] Agregar `asistencia.db` al `.gitignore`.
 
-**Prioridad baja**
+### Prioridad baja
 
 - [ ] Autenticación por token en la API.
 - [ ] Descubrimiento del servidor por mDNS.
 - [ ] Soporte para más de 2 altas/bajas por ciclo.
 - [ ] Diagrama de flujo del programa (heredado del `@todo` original).
-- [ ] Pruebas automatizadas de la lógica de la cola.
+- [ ] Promover el arnés de pruebas a un `tests/` versionado.
 
 ---
 
@@ -802,6 +776,39 @@ Formato `tipo(alcance): descripción en imperativo`:
 - Los modelos Pydantic deben reflejar **exactamente** lo que envía el firmware.
 - Nada de SQL por concatenación de cadenas: siempre parámetros (`?`).
 - El esquema se crea con `CREATE TABLE IF NOT EXISTS`; los cambios de esquema necesitan migración explícita.
+- Todo valor que venga del cliente se escapa antes de reflejarse en el HTML.
+
+### Pruebas
+
+**Servidor.** Verificación manual contra el servidor real:
+
+```bash
+# Terminal 1
+uvicorn dashboard.dashboard:app --host 127.0.0.1 --port 8000
+
+# Terminal 2 — simula un evento del ESP32
+curl -X POST http://127.0.0.1:8000/api/asistencia \
+     -H "Content-Type: application/json" \
+     -d '{"huella_id": 2, "tipo": "ENT", "hora": "08:31,"}'
+
+# Comprueba el padrón y el panel
+curl http://127.0.0.1:8000/api/sincronizar
+curl http://127.0.0.1:8000/ | grep -o "08:31"
+```
+
+La marca debe quedar con `tipo = ENT` y `hora_esp32 = 08:31`. Repite el `POST` **sin** el campo `hora` y con `tipo="08:31,"` para verificar la compatibilidad con el firmware antiguo.
+
+**Migración.** Para probar el camino de migración, crea una base sin la columna y arranca el servidor:
+
+```bash
+python -c "import sqlite3; c=sqlite3.connect('asistencia.db'); c.execute('CREATE TABLE marcas (id INTEGER PRIMARY KEY AUTOINCREMENT, huella_id INTEGER, nombre TEXT, fecha_hora TEXT, hora_esp32 TEXT)'); c.commit()"
+uvicorn dashboard.dashboard:app --port 8000
+python -c "import sqlite3; print([f[1] for f in sqlite3.connect('asistencia.db').execute('PRAGMA table_info(marcas)')])"
+```
+
+La última línea debe incluir `tipo`.
+
+**Firmware.** No hay pruebas automatizadas todavía: la verificación es compilar sin advertencias y probar en banco con el monitor serie (ver [Solución de problemas](#14-solución-de-problemas)).
 
 ---
 

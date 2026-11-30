@@ -33,5 +33,18 @@ Thumbs.db
 *.tmp
 *.bak
 
-# Verification harness (rutas absolutas especificas de esta maquina)
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+venv/
+.venv/
+env/
+
+# Base de datos de ejecucion del servidor (se regenera sola)
+asistencia.db
+*.db-journal
+
+# Arneses de verificacion locales (no forman parte del proyecto)
 .syntaxcheck/
+.selftest/
